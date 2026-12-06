@@ -28,6 +28,10 @@ MAX_PDU = 4
 MAX_SERVER = 4
 # 搜索扩展上限，防止极端输入下无界搜索。
 MAX_EXPANDED = 1_000_000
+# 初排 anytime 搜索的默认“本轮扩展状态数上限”。
+DEFAULT_BUDGET = 200_000
+# anytime 搜索每扩展多少个状态回报一次进度。
+_PROGRESS_CHUNK = 512
 
 
 class ValidationError(ValueError):
@@ -216,6 +220,16 @@ def _num(value):
             return value.numerator
         return round(float(value), 4)
     return value
+
+
+def normalize_budget(value):
+    """校验网页提交的“本轮扩展状态数上限”，返回 1~MAX_EXPANDED 的整数。"""
+    if value is None:
+        return DEFAULT_BUDGET
+    n = _int(value, "扩展状态数上限")
+    if not 1 <= n <= MAX_EXPANDED:
+        raise ValidationError(f"扩展状态数上限必须在 1~{MAX_EXPANDED} 之间")
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +458,135 @@ def search_min_peak(cfg, start):
 
 
 # ---------------------------------------------------------------------------
+# Anytime 最少换线搜索（初排用）
+#
+# 采用启发式排序的深度优先分支限界（DFS branch-and-bound）：
+# - 沿启发式尽快找到第一条安全方案即回报（此时未证最优），值班员可立即开练；
+# - 之后每找到一条更短方案即回报；
+# - 有界搜索空间穷尽后，回报“已证最优”（有方案）或“已证无解”（无方案）；
+# - 扩展数达到本轮预算上限即停止：已有方案 → best_effort（保留最短、未证最优），
+#   尚无方案 → undetermined（用尽预算、尚未判定）。
+#
+# 正确性要点：
+# - tt[state] 记录到达该状态的最浅深度，仅在“严格更浅”时重复扩展；
+#   结合深度剪枝（只找长度 <= best_len-1 的方案），有界 DFS 穷尽时即证明
+#   不存在更短方案（沿最短路径归纳：路径上每个状态都会在不深于其 BFS 深度
+#   的位置被扩展）。
+# - parent 链在任意时刻都对应一条从 start 出发的真实路径（深度严格递减），
+#   找到目标时按链还原，长度以实际还原结果为准（可能优于触发深度）。
+# ---------------------------------------------------------------------------
+
+def _goal_distance(ctx, state):
+    """距完工的差距估计：待腾空 PDU 上的线数 + 未恢复满配的电源组数（仅用于排序）。"""
+    target = ctx["target"]
+    h = 0
+    for pdu_idx in state:
+        if pdu_idx == target:
+            h += 1
+    for idxs in ctx["groups"]:
+        if len(idxs) == 2:
+            a, b = state[idxs[0]], state[idxs[1]]
+            if a is None or b is None or a == b:
+                h += 1
+        elif state[idxs[0]] is None:
+            h += 1
+    return h
+
+
+def search_min_moves_progressive(cfg, start, max_expanded, should_stop=None):
+    """最少换线的 anytime 搜索（生成器），语义见上方说明。
+
+    参数
+    ----
+    max_expanded: 本轮扩展状态数总上限（截断到 1~MAX_EXPANDED）。
+    should_stop: 可选回调，返回 True 时尽快以 outcome="cancelled" 结束。
+
+    每次 yield 一个进度快照 dict：
+      expanded: 已扩展状态数（不超过预算）
+      best: (states, actions) 或 None —— 当前最短方案
+      best_len / best_changed / proven / done
+      outcome: searching | optimal | best_effort | infeasible | undetermined | cancelled
+    """
+    ctx = _build_ctx(cfg)
+    budget = max(1, min(int(max_expanded), MAX_EXPANDED))
+    expanded = 0
+    best = None
+    best_len = None
+    proven = False
+
+    def snapshot(done=False, outcome="searching", best_changed=False):
+        return {
+            "expanded": expanded,
+            "best": best,
+            "best_len": best_len,
+            "best_changed": best_changed,
+            "proven": proven,
+            "done": done,
+            "outcome": outcome,
+        }
+
+    def cancelled():
+        return should_stop is not None and should_stop()
+
+    if _goal_reached_ctx(ctx, start):
+        best = ([start], [])
+        best_len = 0
+        proven = True
+        yield snapshot(done=True, outcome="optimal", best_changed=True)
+        return
+
+    # 迭代式 DFS（显式栈）。tt[state] = 已知到达该状态的最浅深度；
+    # parent[state] = (父状态, 动作)，用于还原当前最短方案。
+    tt = {start: 0}
+    parent = {start: None}
+    stack = [(start, 0)]
+
+    while stack:
+        if cancelled():
+            yield snapshot(done=True, outcome="cancelled")
+            return
+        if expanded >= budget:
+            yield snapshot(
+                done=True,
+                outcome="best_effort" if best is not None else "undetermined",
+            )
+            return
+        cur, d = stack.pop()
+        if tt.get(cur) != d:
+            continue  # 陈旧栈项：之后已用更浅路径到达该状态
+        if best_len is not None and d > best_len - 2:
+            continue  # 该分支不可能产生更短方案
+        expanded += 1
+        loads2, counts = _state_arrays(ctx, cur)
+        neighbors = []
+        for nxt, action, _, _, _ in _iter_neighbors(ctx, cur, loads2, counts):
+            nd = d + 1
+            if best_len is not None and nd > best_len - 1:
+                continue  # 不短于当前最优，无改进价值
+            old = tt.get(nxt)
+            if old is not None and old <= nd:
+                continue  # 已用不更长的路径到达过
+            tt[nxt] = nd
+            parent[nxt] = (cur, action)
+            if _goal_reached_ctx(ctx, nxt):
+                states, actions = _reconstruct(parent, nxt, start)
+                best = (states, actions)
+                best_len = len(actions)
+                yield snapshot(best_changed=True)
+                continue  # 目标状态无需再扩展
+            neighbors.append((_goal_distance(ctx, nxt), nxt))
+        # 启发式小的后压栈、先弹出（优先沿接近完工的方向深入）
+        neighbors.sort(key=lambda item: item[0], reverse=True)
+        for _, nxt in neighbors:
+            stack.append((nxt, d + 1))
+        if expanded % _PROGRESS_CHUNK == 0:
+            yield snapshot()
+
+    proven = True
+    yield snapshot(done=True, outcome="optimal" if best is not None else "infeasible")
+
+
+# ---------------------------------------------------------------------------
 # 方案实体化（把 PDU 级状态映射到具体插座编号）
 # ---------------------------------------------------------------------------
 
@@ -597,6 +740,18 @@ def materialize_plan(cfg, start_state, states, actions, seed=None):
 # 对外入口
 # ---------------------------------------------------------------------------
 
+def result_envelope(cfg, objective, expanded):
+    """规划结果的公共字段（同步规划与初排搜索任务共用同一结构）。"""
+    return {
+        "objective": objective,
+        "expanded_states": expanded,
+        "target_pdu": cfg["target_pdu"],
+        "pdu_names": [p["name"] for p in cfg["pdus"]],
+        "server_names": [s["name"] for s in cfg["servers"]],
+        "cord_labels": [_cord_label(cfg, i) for i in range(len(cfg["cords"]))],
+    }
+
+
 def build_plan(
     config,
     objective="moves",
@@ -660,15 +815,8 @@ def build_plan(
     else:
         states, actions, expanded = search_min_peak(cfg, start)
 
-    result = {
-        "feasible": states is not None,
-        "objective": objective,
-        "expanded_states": expanded,
-        "target_pdu": cfg["target_pdu"],
-        "pdu_names": [p["name"] for p in cfg["pdus"]],
-        "server_names": [s["name"] for s in cfg["servers"]],
-        "cord_labels": [_cord_label(cfg, i) for i in range(len(cfg["cords"]))],
-    }
+    result = result_envelope(cfg, objective, expanded)
+    result["feasible"] = states is not None
     if states is None:
         result.update(
             {

@@ -72,7 +72,8 @@
   .flash { animation:flash .6s ease; }
   @keyframes flash { 0%{background:#0c4a6e;} 100%{background:var(--panel2);} }
   .two-col { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-  @media (max-width:900px){ .two-col{grid-template-columns:1fr;} }
+  .three-col { display:grid; grid-template-columns:1.1fr 1.2fr 1fr; gap:12px; }
+  @media (max-width:900px){ .two-col,.three-col{grid-template-columns:1fr;} }
   code { background:#0b1220; padding:1px 5px; border-radius:4px; }
 </style>
 </head>
@@ -95,13 +96,18 @@
     <h3 style="margin:14px 0 6px;font-size:13px;">服务器与电源线</h3>
     <div class="grid srv" id="srvGrid"></div>
 
-    <div class="two-col" style="margin-top:14px;">
+    <div class="three-col" style="margin-top:14px;">
       <div>
         <label>排程优化目标</label>
         <div class="radios">
           <label><input type="radio" name="objective" value="moves" checked> 换线次数最少</label>
           <label><input type="radio" name="objective" value="peak"> 峰值负载率最低</label>
         </div>
+      </div>
+      <div>
+        <label>本轮扩展状态数上限（仅最少换线初排）</label>
+        <input type="number" id="maxExpanded" min="1" max="1000000" step="1000" value="200000">
+        <div class="muted mini" style="margin-top:4px;">找到安全方案即先显示，搜索继续找更短方案；达到上限即停，保留当前最短方案并标明是否已证最优。</div>
       </div>
       <div style="display:flex;align-items:flex-end;">
         <button id="btnPlan" style="width:100%;" type="button">生成换线方案</button>
@@ -119,7 +125,7 @@
 
   <!-- ============ 3. 演练区 ============ -->
   <section class="card" id="drillCard" hidden>
-    <h2>③ 逐步演练 <span class="tag">可模拟插接失败，停用插座后从实接状态续排</span></h2>
+    <h2>③ 逐步演练 <span class="tag">方案已锁定，后台找到更短方案不影响演练；可模拟插接失败后续排</span></h2>
     <div id="drillBanner"></div>
     <div id="drillBody"></div>
   </section>
@@ -147,13 +153,15 @@ function defaultConfig() {
 let config = defaultConfig();
 
 /* ---------------- 演练运行态 ---------------- */
-let plan = null;
+let plan = null;        // 当前展示的方案；演练开始后即被锁定，不被后台任务替换
 let drill = null;
 /* drill: {
      stepIndex, phase: "idle"|"unplugged", liveState:[pdu|null...],
      liveOutlets: {cordIdx:[pdu,outlet1based]}, extraDisabled:[[pdu,outlet]],
      view: snapshot, blocked:bool, finished:bool, pending: {dstPdu,dstOutlet,cord}
    } */
+let planJob = null;     // 最少换线初排搜索任务：{id, timer, status, outcome, expanded, maxExpanded, proven}
+let pendingPlan = null; // 演练锁定期间后台找到的更短方案（重置演练后可采用）
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
@@ -371,20 +379,15 @@ function disabledSetFromPlan() {
 /* ---------------- 方案渲染 ---------------- */
 function renderPlan() {
   $("planCard").hidden = false;
-  $("planMeta").textContent =
-    `目标：${plan.objective === "moves" ? "换线次数最少" : "峰值负载率最低"} · 扩展状态 ${plan.expanded_states}`;
-  const banner = $("planBanner");
+  renderPlanMeta();
+  renderPlanBanner();
   const body = $("planBody");
-
+  if (!plan) { body.innerHTML = ""; return; }
   if (!plan.feasible) {
-    banner.innerHTML = `<div class="banner error">无安全方案：${esc(plan.reason)}。当前接线保持不变，请调整配置后重新规划。</div>`;
     body.innerHTML = snapshotHTML(plan.current_snapshot, "当前接线（已停止）", disabledSetFromPlan());
-    $("drillCard").hidden = true;
+    if (!drill) $("drillCard").hidden = true; // 演练被阻断时保留演练区可见
     return;
   }
-  banner.innerHTML = `<div class="banner success">
-    方案可行：共 <b>${plan.move_count}</b> 次换线，全程峰值负载率 <b>${(plan.peak_rate * 100).toFixed(1)}%</b>，
-    完工时待腾空 PDU 已清空、所有双线服务器恢复双路。</div>`;
 
   const stepsHtml = plan.steps.map((st, i) => `
     <div class="step" id="step-${i}">
@@ -404,9 +407,65 @@ function renderPlan() {
     <h3 style="font-size:13px;margin:14px 0 6px;">完工接线</h3>
     ${snapshotHTML(plan.final, "方案终点（检修 PDU 已腾空）", disabledSetFromPlan())}
     <div class="btnrow">
-      <button id="btnStartDrill" type="button">▶ 开始逐步演练</button>
+      <button id="btnStartDrill" type="button">▶ 开始逐步演练（锁定当前方案）</button>
     </div>`;
   $("btnStartDrill").onclick = startDrill;
+}
+
+function renderPlanMeta() {
+  let txt = "";
+  if (planJob) {
+    txt = `目标：换线次数最少 · 扩展状态 ${planJob.expanded} / 上限 ${planJob.maxExpanded}`;
+    if (plan && plan.feasible) txt += planJob.proven ? " · 已证最优" : " · 未证最优";
+  } else if (plan) {
+    txt = `目标：${plan.objective === "moves" ? "换线次数最少" : "峰值负载率最低"} · 扩展状态 ${plan.expanded_states}`;
+  }
+  $("planMeta").textContent = txt;
+}
+
+function renderPlanBanner() {
+  const banner = $("planBanner");
+  let html = "";
+  if (planJob) {
+    const searching = planJob.status === "searching";
+    if (plan && plan.feasible) {
+      const peakTxt = `全程峰值负载率 ${(plan.peak_rate * 100).toFixed(1)}%`;
+      if (searching) {
+        html = `<div class="banner info">已找到安全方案（<b>${plan.move_count}</b> 次换线，${peakTxt}），
+          可立即开始演练；搜索仍在继续寻找更短方案（已扩展 ${planJob.expanded} / ${planJob.maxExpanded}）。</div>`;
+      } else if (planJob.outcome === "optimal") {
+        html = `<div class="banner success">方案可行：共 <b>${plan.move_count}</b> 次换线，${peakTxt}。
+          <b>已证明为最短方案</b>（共扩展 ${planJob.expanded} 个状态）。</div>`;
+      } else if (planJob.outcome === "best_effort") {
+        html = `<div class="banner warn">已达本轮扩展上限（${planJob.expanded} / ${planJob.maxExpanded}），搜索停止。
+          保留当前最短方案 <b>${plan.move_count}</b> 次换线（${peakTxt}），<b>尚未证明最优</b>；可增大上限后重新搜索。</div>`;
+      } else if (planJob.outcome === "cancelled") {
+        html = `<div class="banner warn">搜索已取消，保留当前方案（<b>${plan.move_count}</b> 次换线，未证最优）。</div>`;
+      } else if (planJob.outcome === "error") {
+        html = `<div class="banner error">搜索任务出错：${esc(planJob.error || "未知错误")}</div>`;
+      }
+    } else if (plan && !plan.feasible) {
+      html = `<div class="banner error">${esc(plan.reason)}</div>`;
+    } else if (searching) {
+      html = `<div class="banner info">正在搜索安全方案…（已扩展 ${planJob.expanded} / ${planJob.maxExpanded} 个状态）</div>`;
+    } else if (planJob.outcome === "error") {
+      html = `<div class="banner error">搜索任务出错：${esc(planJob.error || "未知错误")}</div>`;
+    }
+    // 演练锁定期间，后台找到的更短方案只提示、不改变演练
+    if (drill && plan && plan.feasible && pendingPlan && pendingPlan.move_count < plan.move_count) {
+      html += `<div class="banner warn">🔒 后台找到更短方案（<b>${pendingPlan.move_count}</b> 次换线），
+        但演练已锁定当前 <b>${plan.move_count}</b> 次方案：接线与下一步不受影响。重置演练后可采用新方案。</div>`;
+    }
+  } else if (plan) {
+    if (!plan.feasible) {
+      html = `<div class="banner error">无安全方案：${esc(plan.reason)}。当前接线保持不变，请调整配置后重新规划。</div>`;
+    } else {
+      html = `<div class="banner success">方案可行：共 <b>${plan.move_count}</b> 次换线，
+        全程峰值负载率 <b>${(plan.peak_rate * 100).toFixed(1)}%</b>，
+        完工时待腾空 PDU 已清空、所有双线服务器恢复双路。</div>`;
+    }
+  }
+  banner.innerHTML = html;
 }
 
 /* ---------------- 演练逻辑 ---------------- */
@@ -431,6 +490,7 @@ function startDrill() {
 
 function renderDrill() {
   const card = $("drillCard"), bb = $("drillBanner"), body = $("drillBody");
+  card.hidden = false; // 续排被阻断时也要展示“停在当前接线”
   const dis = disabledSetFromPlan();
   let banner = "";
   if (drill.blocked) {
@@ -486,7 +546,17 @@ function renderDrill() {
   </div>`;
   body.innerHTML = html;
 
-  $("btnResetDrill").onclick = () => { drill = null; $("drillBanner").innerHTML = ""; $("drillCard").hidden = true; };
+  $("btnResetDrill").onclick = () => {
+    drill = null;
+    $("drillBanner").innerHTML = "";
+    $("drillCard").hidden = true;
+    // 演练锁定期间若后台找到了更短方案，重置后采用它
+    if (pendingPlan) {
+      plan = pendingPlan;
+      pendingPlan = null;
+      renderPlan();
+    }
+  };
   const bu = $("btnUnplug"); if (bu) bu.onclick = doUnplug;
   const bo = $("btnPlugOk"); if (bo) bo.onclick = doPlugSuccess;
   const bf = $("btnPlugFail"); if (bf) bf.onclick = doPlugFail;
@@ -527,6 +597,9 @@ async function doPlugFail() {
   drill.extraDisabled.push([dstPdu, dstOutlet]);
   drill.phase = "idle";
   drill.pending = null;
+  // 初排搜索任务的结果对续排已无意义，取消之
+  cancelPlanJob();
+  pendingPlan = null;
   // 线仍处于悬空；按实接状态 + 累计停用插座续排
   const { payload } = collectConfig();
   const body = {
@@ -577,6 +650,107 @@ function advanceAfterAction(step) {
   renderDrill();
 }
 
+/* ---------------- 初排搜索任务（最少换线，anytime） ---------------- */
+function cancelPlanJob() {
+  if (!planJob) return;
+  if (planJob.timer) clearInterval(planJob.timer);
+  fetch(`/api/plan/jobs/${planJob.id}/cancel`, { method: "POST" }).catch(() => {});
+  planJob = null;
+}
+
+async function pollPlanJob() {
+  if (!planJob) return;
+  const jobId = planJob.id;
+  let data;
+  try {
+    data = await fetch(`/api/plan/jobs/${jobId}`).then((r) => r.json());
+  } catch (err) {
+    return; // 网络抖动，下一轮再试
+  }
+  if (!planJob || planJob.id !== jobId) return; // 期间已被新任务替换
+  if (!data.ok) {
+    clearInterval(planJob.timer);
+    planJob.timer = null;
+    planJob.status = "done";
+    planJob.outcome = "error";
+    planJob.error = data.error || "搜索任务查询失败";
+    renderPlanMeta();
+    renderPlanBanner();
+    return;
+  }
+  const j = data.job;
+  planJob.status = j.status;
+  planJob.outcome = j.outcome;
+  planJob.expanded = j.expanded;
+  planJob.proven = j.proven_optimal;
+  planJob.error = j.error;
+  if (j.plan && j.plan.feasible) {
+    if (drill) {
+      // 演练进行中：方案已锁定，更短方案仅记录并提示，不改变接线与下一步
+      if (plan && plan.feasible && j.plan.move_count < plan.move_count) {
+        if (!pendingPlan || j.plan.move_count < pendingPlan.move_count) pendingPlan = j.plan;
+      }
+    } else if (!plan || !plan.feasible ||
+               plan.move_count !== j.plan.move_count ||
+               plan.expanded_states !== j.plan.expanded_states) {
+      plan = j.plan; // 仅在方案确实更新时重绘，避免打断查看
+      renderPlan();
+    }
+  } else if (j.plan && !j.plan.feasible && !drill) {
+    if (!plan || plan.feasible) {
+      plan = j.plan; // 终态：已证无解 / 用尽预算未判定
+      renderPlan();
+    }
+  }
+  renderPlanMeta();
+  renderPlanBanner();
+  if (j.status === "done" && planJob && planJob.id === jobId) {
+    clearInterval(planJob.timer);
+    planJob.timer = null;
+  }
+}
+
+async function startPlanJob(payload) {
+  cancelPlanJob();
+  pendingPlan = null;
+  drill = null;
+  $("drillCard").hidden = true;
+  const budget = Math.max(1, Math.min(1000000, Math.floor(+($("maxExpanded").value) || 0) || 200000));
+  $("maxExpanded").value = budget;
+  payload.max_expanded = budget;
+  const data = await postJSON("/api/plan/start", payload);
+  if (!data.ok) {
+    showError($("configError"), data.error);
+    renderPlanMeta(); // 任务未建起，刷新掉旧任务的状态展示
+    renderPlanBanner();
+    return;
+  }
+  planJob = {
+    id: data.job_id, timer: null, status: "searching", outcome: "searching",
+    expanded: 0, maxExpanded: data.max_expanded, proven: false, error: null
+  };
+  plan = null;
+  renderPlan(); // 先显示“正在搜索”
+  planJob.timer = setInterval(pollPlanJob, 400);
+  pollPlanJob();
+}
+
+async function runSyncPlan(payload) {
+  cancelPlanJob();
+  pendingPlan = null;
+  drill = null;
+  $("drillCard").hidden = true;
+  const data = await postJSON("/api/plan", payload);
+  if (!data.ok) {
+    showError($("configError"), data.error);
+    renderPlanMeta();
+    renderPlanBanner();
+    return;
+  }
+  plan = data.plan;
+  renderPlan();
+}
+
 /* ---------------- 生成方案 ---------------- */
 $("btnPlan").onclick = async () => {
   const { payload, error } = collectConfig();
@@ -585,11 +759,11 @@ $("btnPlan").onclick = async () => {
   payload.objective = document.querySelector('input[name="objective"]:checked').value;
   $("btnPlan").disabled = true;
   try {
-    const data = await postJSON("/api/plan", payload);
-    if (!data.ok) { showError($("configError"), data.error); return; }
-    plan = data.plan;
-    drill = null;
-    renderPlan();
+    if (payload.objective === "moves") {
+      await startPlanJob(payload); // 初排：找到安全方案即显示，搜索继续找更短
+    } else {
+      await runSyncPlan(payload);
+    }
   } catch (err) {
     showError($("configError"), `请求失败：${err.message}`);
   } finally {
